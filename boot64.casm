@@ -1,0 +1,116 @@
+# ========================================================== #
+# CUSTOM 64-BIT BOOTLOADER                                   #
+# 100% Made from Scratch in Machine Code (Custom Assembly)   #
+# Operates independently of any libraries/compilers/assembler#
+# It transitions the CPU from 16-bit -> 32-bit -> 64-bit     #
+# ========================================================== #
+
+# [1] 16-BIT REAL MODE INITIALIZATION
+FA          # cli               : Disable interrupts
+31 C0       # xor ax, ax        : Zero out AX register
+8E D8       # mov ds, ax        : Data Segment = 0
+8E C0       # mov es, ax        : Extra Segment = 0
+8E D0       # mov ss, ax        : Stack Segment = 0
+BC 00 7C    # mov sp, 0x7c00    : Stack Pointer = 0x7C00
+
+# [1.5] LOAD KERNEL FROM DISK (INT 13h)
+B4 02       # mov ah, 0x02      : Read Sectors
+B0 20       # mov al, 0x20      : Read 32 sectors (16KB)
+B5 00       # mov ch, 0x00      : Cylinder 0
+B1 02       # mov cl, 0x02      : Sector 2 (Kernel start)
+B6 00       # mov dh, 0x00      : Head 0
+BB 00 80    # mov bx, 0x8000    : Buffer offset 0x8000 (in es=0)
+CD 13       # int 0x13          : BIOS Disk Interrupt
+
+# [2] ENABLE A20 LINE (Fast A20)
+E4 92       # in al, 0x92       : Read System Control Port A
+0C 02       # or al, 2          : Set A20 Enable bit
+E6 92       # out 0x92, al      : Write back to enable
+
+# [3] LOAD GLOBAL DESCRIPTOR TABLE (GDT)
+0F 01 16 30 7D  # lgdt [0x7D30] : Load GDT descriptor at 0x7D30
+
+# [4] ENTER 32-BIT PROTECTED MODE
+0F 20 C0    # mov eax, cr0      : Read CR0 (Control Register 0)
+0C 01       # or al, 1          : Set PE (Protected Mode Enable) bit
+0F 22 C0    # mov cr0, eax      : Write back to CR0
+EA 33 7C 08 00  # jmp 0x08:0x7C33 : Far jump to flush instruction pipeline
+
+# --- OFFSET 0x0033: 32-BIT PROTECTED MODE ---
+# [5] SET UP 32-BIT SEGMENTS
+B8 10 00 00 00  # mov eax, 0x10 : Load 32-bit Data Segment descriptor (0x10)
+8E D8       # mov ds, ax
+8E C0       # mov es, ax
+8E E0       # mov fs, ax
+8E E8       # mov gs, ax
+8E D0       # mov ss, ax
+
+# [6] CLEAR MEMORY FOR PAGE TABLES (at 0x1000)
+BF 00 10 00 00  # mov edi, 0x1000 : Start of page tables
+0F 22 DF        # mov cr3, edi    : Store in CR3 (Page directory base)
+31 C0           # xor eax, eax    : Fill with 0
+B9 00 0C 00 00  # mov ecx, 3072   : 3072 * 4 bytes = 12KB
+F3 AB           # rep stosd       : Fast clear via CPU string ops
+
+# [7] SET UP IDENTITY PAGING (2MB Page Size)
+C7 05 00 10 00 00 03 20 00 00  # mov [0x1000], 0x2003 : PML4 -> PDPT
+C7 05 00 20 00 00 03 30 00 00  # mov [0x2000], 0x3003 : PDPT -> PD
+C7 05 00 30 00 00 83 00 00 00  # mov [0x3000], 0x0083 : PD -> 2MB Page (0x0 to 0x1FFFFF)
+
+# [8] ENABLE PAE (Physical Address Extension)
+0F 20 E0        # mov eax, cr4
+0D 20 00 00 00  # or eax, 0x20
+0F 22 E0        # mov cr4, eax
+
+# [9] ENABLE LONG MODE (64-BIT) IN EFER MSR
+B9 80 00 00 C0  # mov ecx, 0xC0000080 : EFER MSR address
+0F 32           # rdmsr               : Read MSR into EAX
+0D 00 01 00 00  # or eax, 0x100       : Set LME (Long Mode Enable) bit
+0F 30           # wrmsr               : Write back to MSR
+
+# [10] ENABLE PAGING TO COMPLETE TRANSITION
+0F 20 C0        # mov eax, cr0
+0D 00 00 00 80  # or eax, 0x80000000  : Set PG (Paging Enable)
+0F 22 C0        # mov cr0, eax
+
+# [11] JUMP TO 64-BIT CODE SEGMENT
+EA 9C 7C 00 00 18 00 # jmp 0x18:0x7C9C : Far jump into 64-bit Long Mode
+
+# --- OFFSET 0x009C: 64-BIT LONG MODE ---
+# [12] 64-BIT SETUP AND CHAINLOAD KERNEL
+66 31 C0        # xor ax, ax          : Zero out 16-bit registers
+8E D8           # mov ds, ax          
+8E C0           # mov es, ax
+8E E0           # mov fs, ax
+8E E8           # mov gs, ax
+8E D0           # mov ss, ax
+
+# Chainload: Jump to Kernel Entry Point (Memory 0x8000)
+48 C7 C0 00 80 00 00 # mov rax, 0x8000
+FF E0                # jmp rax
+
+# ========================================================== #
+# PAD FILE UP TO GDT OFFSET (0x0110 / 272 bytes)             #
+# (The built-from-scratch compiler handles this directive)   #
+# ========================================================== #
+@PAD 272
+
+# --- OFFSET 0x0110: GDT (GLOBAL DESCRIPTOR TABLE) ---
+# Null Descriptor (0x00)
+00 00 00 00 00 00 00 00
+# 32-bit Code Descriptor (0x08)
+FF FF 00 00 00 9A CF 00
+# 32-bit Data Descriptor (0x10)
+FF FF 00 00 00 92 CF 00
+# 64-bit Code Descriptor (0x18)
+00 00 00 00 00 9A AF 00
+
+# --- OFFSET 0x0130: GDT DESCRIPTOR POINTER ---
+1F 00       # Size limit (32 bytes - 1 = 0x1F)
+10 7D 00 00 # Base Address (0x7D10 = 0x7C00 + 0x0110)
+
+# ========================================================== #
+# BOOT SIGNATURE AT BYTE 510                                 #
+# ========================================================== #
+@PAD 510
+55 AA       # Magic bytes telling BIOS this sector is bootable
